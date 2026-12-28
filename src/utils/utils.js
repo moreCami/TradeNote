@@ -177,13 +177,16 @@ export function useInitParse() {
                     const user=await Parse.User.become(response.data.sessionToken);
                     const accounts=user.get('accounts')||[];
                     const selected=accounts.map(a=>a.value);
-                    const revision=JSON.stringify(selected);
+                    const range=response.data.range;
+                    const revision=JSON.stringify([selected,range]);
                     if(localStorage.getItem('ownerAccountRevision')!==revision){
                         localStorage.setItem('ownerAccountRevision',revision);
                         localStorage.setItem('selectedAccounts',selected.join(','));
                         localStorage.setItem('selectedGrossNet','gross');
-                        localStorage.setItem('selectedDateRange',JSON.stringify({start:0,end:0}));
-                        localStorage.setItem('selectedPeriodRange',JSON.stringify({value:'all',label:'All',start:0,end:0}));
+                        if(range&&Number.isFinite(range.start)&&Number.isFinite(range.end)){
+                            localStorage.setItem('selectedDateRange',JSON.stringify(range));
+                            localStorage.setItem('selectedPeriodRange',JSON.stringify({value:'custom',label:'Custom',start:-1,end:-1}));
+                        }
                     }
                     useGetCurrentUser();
                     useGetTimeZone();

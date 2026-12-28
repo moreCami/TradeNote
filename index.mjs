@@ -73,7 +73,12 @@ const setupApiRoutes = (app) => {
             const result=await axios.post('http://127.0.0.1:'+port+'/parse/loginAs',{userId:users[0].id},
                 {headers:{'X-Parse-Application-Id':process.env.APP_ID,'X-Parse-Master-Key':process.env.MASTER_KEY}});
             if(typeof result.data.sessionToken!=='string') return res.sendStatus(503);
-            return res.json({sessionToken:result.data.sessionToken});
+            const first=new ParseNode.Query('trades').equalTo('user',users[0]).ascending('dateUnix');
+            const last=new ParseNode.Query('trades').equalTo('user',users[0]).descending('dateUnix');
+            const [lo,hi]=await Promise.all([first.first({useMasterKey:true}),last.first({useMasterKey:true})]);
+            const start=lo?.get('dateUnix'), end=hi?.get('dateUnix');
+            const range=Number.isFinite(start)&&Number.isFinite(end)&&end>=start?{start,end:end+86400}:null;
+            return res.json({sessionToken:result.data.sessionToken,range});
         } catch {
             return res.sendStatus(503);
         }
