@@ -1,4 +1,5 @@
 import express from 'express';
+import { ownerAllowed } from './scripts/owner-access.mjs';
 import { ParseServer } from 'parse-server'
 //var ParseDashboard = require('parse-dashboard');
 import ParseNode from 'parse/node.js'
@@ -61,6 +62,23 @@ export let allowRegister = false
 /**************************** APIs ****************************/
 
 const setupApiRoutes = (app) => {
+    app.post('/api/owner-session', async (req,res) => {
+        res.set('Cache-Control','no-store');
+        if (!ownerAllowed(req)) return res.sendStatus(403);
+        try {
+            const q=new ParseNode.Query(ParseNode.User);
+            q.limit(2);
+            const users=await q.find({useMasterKey:true});
+            if(users.length!==1||users[0].id!==process.env.TRADENOTE_OWNER_ID) return res.sendStatus(403);
+            const result=await axios.post('http://127.0.0.1:'+port+'/parse/loginAs',{userId:users[0].id},
+                {headers:{'X-Parse-Application-Id':process.env.APP_ID,'X-Parse-Master-Key':process.env.MASTER_KEY}});
+            if(typeof result.data.sessionToken!=='string') return res.sendStatus(503);
+            return res.json({sessionToken:result.data.sessionToken});
+        } catch {
+            return res.sendStatus(503);
+        }
+    });
+
 
     app.post("/api/parseAppId", (req, res) => {
         //console.log("\nAPI : post APP ID")

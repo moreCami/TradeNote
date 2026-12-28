@@ -168,6 +168,32 @@ export function useInitParse() {
         Parse.initialize(parse_app_id)
         Parse.serverURL = parse_url
 
+        // Only the local/private owner bridge can mint this session. On a
+        // declined request the usual authenticated login remains available.
+        if (parse_app_id && path === "/") {
+            try {
+                const response = await axios.post('/api/owner-session');
+                if (response.data?.sessionToken) {
+                    const user=await Parse.User.become(response.data.sessionToken);
+                    const accounts=user.get('accounts')||[];
+                    const selected=accounts.map(a=>a.value);
+                    const revision=JSON.stringify(selected);
+                    if(localStorage.getItem('ownerAccountRevision')!==revision){
+                        localStorage.setItem('ownerAccountRevision',revision);
+                        localStorage.setItem('selectedAccounts',selected.join(','));
+                        localStorage.setItem('selectedGrossNet','gross');
+                        localStorage.setItem('selectedDateRange',JSON.stringify({start:0,end:0}));
+                        localStorage.setItem('selectedPeriodRange',JSON.stringify({value:'all',label:'All',start:0,end:0}));
+                    }
+                    useGetCurrentUser();
+                    useGetTimeZone();
+                    await useGetPeriods();
+                    await useSetValues();
+                    window.location.replace('/dashboard');
+                    return resolve();
+                }
+            } catch { /* normal login remains available */ }
+        }
         if ((parse_app_id == "") && path != "/" && path != "/register") window.location.replace("/")
         if (parse_app_id != "") await useCheckCurrentUser()
         resolve()
