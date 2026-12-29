@@ -98,7 +98,9 @@ function checkSpace(additional=0){
  if(b.dev!==db.dev)throw Error('Journal database and backup must retain exact local volume');
  for(const p of [backupDir,databaseDir]){const st=fs.statfsSync(p);if(st.bavail*st.bsize<reserve+additional)throw Error('SSD reserve cannot accommodate journal backup and stage')}
 }
-function writePrivate(path,data){const fd=fs.openSync(path,'wx',0o600);try{fs.writeFileSync(fd,data);fs.fsyncSync(fd)}finally{fs.closeSync(fd)}}
+function fsyncDir(dir){const fd=fs.openSync(dir,'r');try{fs.fsyncSync(fd)}finally{fs.closeSync(fd)}}
+function writePrivate(file,data){const fd=fs.openSync(file,'wx',0o600);try{fs.writeFileSync(fd,data);fs.fsyncSync(fd)}finally{fs.closeSync(fd)}fsyncDir(path.dirname(file))}
+const equalAccounts=(a,b)=>BSON.EJSON.stringify(a,{relaxed:false})===BSON.EJSON.stringify(b,{relaxed:false});
 if(process.env.TRADENOTE_DATABASE!=='tradenote'||new URL(process.env.MONGO_URI).hostname!=='127.0.0.1'||new URL(process.env.MONGO_URI).port!=='27028')throw Error('Pinned local database only');
 let lock=false,swapStarted=false,swapDone=false,client;
 try{
@@ -136,25 +138,38 @@ try{
   const fresh=await db.collection('_User').findOne({_id:user._id},{projection:{accounts:1}});
   if(!fresh||BSON.EJSON.stringify({trades:current,accounts:fresh.accounts,userId:user._id},{relaxed:false})!==encoded)throw Error('Prior simulated journal or account changed during staging');
   swapStarted=true;await db.collection('trades').rename(old);
-  let accountChanged=false;const newAccounts=[{value:ACCOUNT,label:ACCOUNT}];
+  const newAccounts=[{value:ACCOUNT,label:ACCOUNT}];
   try{
    await db.collection(stage).rename('trades');
    const updated=await db.collection('_User').updateOne({_id:user._id,accounts:fresh.accounts},{$set:{accounts:newAccounts}});
-   if(updated.matchedCount!==1)throw Error('Simulated account changed');accountChanged=true;
+   if(updated.matchedCount!==1)throw Error('Simulated account changed');
+   const currentOwner=await db.collection('_User').findOne({_id:user._id},{projection:{accounts:1}});
+   if(!currentOwner||!equalAccounts(currentOwner.accounts,newAccounts))throw Error('Account readback differs');
    verifyDocs(await db.collection('trades').find().toArray());verifyQuiescent();
    const receipt=JSON.stringify({schema:'verified-simulated-journal-v1',runId:RUN,sourceSHA256:SOURCE_SHA,approvalSHA256:APPROVAL_SHA,ledgerDigest:LEDGER_DIGEST,independentlyVerifiedSource:true,importVerified:true,...EXPECTED});
-   const markerTmp=marker+'.'+stamp+'.tmp';writePrivate(markerTmp,receipt);try{fs.linkSync(markerTmp,marker)}finally{fs.unlinkSync(markerTmp)}
+   const markerTmp=marker+'.'+stamp+'.tmp';writePrivate(markerTmp,receipt);try{fs.linkSync(markerTmp,marker);fsyncDir(path.dirname(marker))}finally{fs.unlinkSync(markerTmp);fsyncDir(path.dirname(markerTmp))}
    swapDone=true;
   }catch(e){
    // Never overwrite an account changed by another process. If quiescence
    // or exact stage identity cannot be re-established, hold with old+backup.
    verifyQuiescent();
-   if(accountChanged){const undone=await db.collection('_User').updateOne({_id:user._id,accounts:newAccounts},{$set:{accounts:fresh.accounts}});if(undone.matchedCount!==1)throw Error('Rollback held: simulated account changed; use durable swap journal')}
+   if(fs.existsSync(marker))throw Error('Rollback held: import marker present after uncertain commit; use durable journal');
+   const observed=await db.collection('_User').findOne({_id:user._id},{projection:{accounts:1}});
+   if(!observed)throw Error('Rollback held: owner missing');
+   if(equalAccounts(observed.accounts,newAccounts)){
+    const undone=await db.collection('_User').updateOne({_id:user._id,accounts:newAccounts},{$set:{accounts:fresh.accounts}});
+    if(undone.matchedCount!==1)throw Error('Rollback held: simulated account changed; use durable swap journal');
+   }else if(!equalAccounts(observed.accounts,fresh.accounts))throw Error('Rollback held: unexpected account; use durable swap journal');
+   const restored=await db.collection('_User').findOne({_id:user._id},{projection:{accounts:1}});
+   if(!restored||!equalAccounts(restored.accounts,fresh.accounts))throw Error('Rollback held: account readback differs');
    if((await db.listCollections({name:'trades'}).toArray()).length){verifyDocs(await db.collection('trades').find().toArray());await db.collection('trades').rename(stage)}
-   await db.collection(old).rename('trades');swapDone=true;
+   await db.collection(old).rename('trades');
+   const restoredTrades=await db.collection('trades').find().toArray();
+   if(BSON.EJSON.stringify({trades:restoredTrades,accounts:restored.accounts,userId:user._id},{relaxed:false})!==encoded)throw Error('Rollback held: restored trade bytes differ');
+   swapDone=true;
    throw e;
   }
   // Keep old collection as reversible rollback, not attached to current journal.
   console.log('REPLACED',JSON.stringify({backup,backupSHA256:sha(encoded),rollbackCollection:old,swapJournal:journal,...EXPECTED}));
  }
-}finally{if(client)await client.close();if(lock&&(!swapStarted||swapDone))fs.unlinkSync(maintenance)}
+}finally{if(client)await client.close();if(lock&&(!swapStarted||swapDone)){fs.unlinkSync(maintenance);fsyncDir(path.dirname(maintenance))}}
