@@ -1,6 +1,7 @@
 // Fixed historical simulated journal import. No brokerage or credentials in output.
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import {createHash} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import {MongoClient,BSON} from 'mongodb';
@@ -14,6 +15,8 @@ const LEDGER_DIGEST='c39f166fc43dfbe0b8b67df9b5bfe7f92e24dde95fe0c7ff8f9a7c19c68
 const ACCOUNT='SIMULATED GROSS #28800',OLD='SIMULATED GROSS #28582';
 const EXPECTED={days:251,campaigns:26003,executions:52097,gross:42562.52};
 const [root,backupDir,mode='verify']=process.argv.slice(2);
+const support=path.join(os.homedir(),'Library/Application Support/TradeNote'), databaseDir=path.join(support,'db'),maintenance=path.join(support,'journal-import-maintenance.lock');
+const reserve=16*1024**3;
 if(!root||!backupDir||!['verify','replace'].includes(mode))throw Error('Usage: approved-root backup-dir verify|replace');
 const sha=b=>createHash('sha256').update(b).digest('hex');
 function exact(p,h){if(fs.realpathSync(p)!==p||fs.lstatSync(p).isSymbolicLink())throw Error('Unsafe source path');const b=fs.readFileSync(p);if(sha(b)!==h)throw Error('Pinned source hash mismatch');return JSON.parse(b)}
@@ -65,6 +68,7 @@ function verifyDocs(docs){
  return {days:docs.length,campaigns:actual.length,executions:flat.length,gross:EXPECTED.gross};
 }
 function verifyQuiescent(){
+ if(process.env.TRADENOTE_DATABASE!=='tradenote')throw Error('Exact logical journal database required');
  const uri=new URL(process.env.MONGO_URI);
  if(uri.hostname!=='127.0.0.1'||uri.port!=='27028')throw Error('Expected isolated loopback journal database');
  let appLoaded=false;
@@ -84,9 +88,22 @@ function verifyQuiescent(){
  }
  if(!ours||!mongo)throw Error('Cannot establish exclusive local journal writer');
 }
+function privateDirectory(p,expected){
+ if(p!==expected||fs.realpathSync(p)!==p)throw Error('Unexpected local journal directory');
+ const st=fs.lstatSync(p);if(!st.isDirectory()||st.isSymbolicLink()||st.uid!==process.getuid()||st.mode&0o077)throw Error('Untrusted local journal directory');
+ return st;
+}
+function checkSpace(additional=0){
+ const b=privateDirectory(backupDir,path.join(support,'backups')),db=privateDirectory(databaseDir,path.join(support,'db'));
+ if(b.dev!==db.dev)throw Error('Journal database and backup must retain exact local volume');
+ for(const p of [backupDir,databaseDir]){const st=fs.statfsSync(p);if(st.bavail*st.bsize<reserve+additional)throw Error('SSD reserve cannot accommodate journal backup and stage')}
+}
 function writePrivate(path,data){const fd=fs.openSync(path,'wx',0o600);try{fs.writeFileSync(fd,data);fs.fsyncSync(fd)}finally{fs.closeSync(fd)}}
-const client=await MongoClient.connect(process.env.MONGO_URI),db=client.db(process.env.TRADENOTE_DATABASE);
+if(process.env.TRADENOTE_DATABASE!=='tradenote'||new URL(process.env.MONGO_URI).hostname!=='127.0.0.1'||new URL(process.env.MONGO_URI).port!=='27028')throw Error('Pinned local database only');
+let lock=false,swapStarted=false,swapDone=false,client;
 try{
+ if(mode==='replace'){checkSpace();writePrivate(maintenance,JSON.stringify({pid:process.pid,runId:RUN,startedAt:new Date().toISOString()}));lock=true;}
+ client=await MongoClient.connect(process.env.MONGO_URI);const db=client.db('tradenote');
  const users=await db.collection('_User').find({}, {projection:{accounts:1,timeZone:1}}).toArray();
  if(users.length!==1||users[0].accounts?.length!==1||users[0].accounts[0].value!==OLD)throw Error('Only existing #28582 simulated journal may be replaced');
  const user=users[0];currentUser.value={objectId:user._id,timeZone:user.timeZone};timeZoneTrade.value='America/New_York';gotExistingTradesArray.value=true;existingTradesArray.length=0;uploadMfePrices.value=false;
@@ -103,23 +120,22 @@ try{
   if(prior.length!==251||prior.flatMap(d=>d.trades).length!==10053||prior.flatMap(d=>d.executions).length!==20106||
     prior.some(d=>d._p_user!=='_User$'+user._id||d.trades.some(t=>t.account!==OLD||t.openPosition)||d.executions.some(t=>t.account!==OLD)))throw Error('Unexpected prior account or trade inventory');
   const encoded=BSON.EJSON.stringify({trades:prior,accounts:user.accounts,userId:user._id},{relaxed:false});
-  const reserve=16*1024**3,stat=fs.statfsSync(backupDir);
-  if(stat.bavail*stat.bsize<reserve+Buffer.byteLength(encoded)+100*1024**2)throw Error('SSD reserve cannot accommodate backup and stage');
+  checkSpace(Buffer.byteLength(encoded)+100*1024**2);
   const stamp=Date.now(),backup=path.join(backupDir,'journal-before-28800-'+stamp+'.ejson');
   writePrivate(backup,encoded);
   if(BSON.EJSON.stringify(BSON.EJSON.parse(fs.readFileSync(backup,'utf8')),{relaxed:false})!==encoded||sha(fs.readFileSync(backup))!==sha(encoded))throw Error('Backup exact verification failed');
   const stage='trades_stage_28800_'+stamp,old='trades_old_28582_'+stamp;
   const journal=path.join(backupDir,'swap-28800-'+stamp+'.json');
-  writePrivate(journal,JSON.stringify({schema:'simulated-journal-swap-v1',backup,backupSHA256:sha(encoded),stage,old,originalAccount:OLD,newAccount:ACCOUNT,recovery:'Inspect collection names and current simulated account with app stopped. Retain old collection and backup. Never drop or overwrite a collection until its exact identity is verified.'}));
+  writePrivate(journal,JSON.stringify({schema:'simulated-journal-swap-v1',backup,backupSHA256:sha(encoded),stage,old,originalAccount:OLD,newAccount:ACCOUNT,priorAccountSHA256:sha(BSON.EJSON.stringify(user.accounts,{relaxed:false})),userId:user._id,recovery:'Inspect collection names and current simulated account with app stopped. Retain old collection and backup. Never drop or overwrite a collection until its exact identity is verified.'}));
   await db.collection(stage).insertMany(docs);
   for(const i of await db.collection('trades').indexes()){if(i.name==='_id_')continue;const {key,v,ns,...options}=i;await db.collection(stage).createIndex(key,options)}
   verifyDocs(await db.collection(stage).find().toArray());
   // Last-moment exact comparison, no changes to application account or other collections.
-  verifyQuiescent();
+  verifyQuiescent();checkSpace();
   const current=await db.collection('trades').find().toArray();
   const fresh=await db.collection('_User').findOne({_id:user._id},{projection:{accounts:1}});
   if(!fresh||BSON.EJSON.stringify({trades:current,accounts:fresh.accounts,userId:user._id},{relaxed:false})!==encoded)throw Error('Prior simulated journal or account changed during staging');
-  await db.collection('trades').rename(old);
+  swapStarted=true;await db.collection('trades').rename(old);
   let accountChanged=false;const newAccounts=[{value:ACCOUNT,label:ACCOUNT}];
   try{
    await db.collection(stage).rename('trades');
@@ -128,16 +144,17 @@ try{
    verifyDocs(await db.collection('trades').find().toArray());verifyQuiescent();
    const receipt=JSON.stringify({schema:'verified-simulated-journal-v1',runId:RUN,sourceSHA256:SOURCE_SHA,approvalSHA256:APPROVAL_SHA,ledgerDigest:LEDGER_DIGEST,independentlyVerifiedSource:true,importVerified:true,...EXPECTED});
    const markerTmp=marker+'.'+stamp+'.tmp';writePrivate(markerTmp,receipt);try{fs.linkSync(markerTmp,marker)}finally{fs.unlinkSync(markerTmp)}
+   swapDone=true;
   }catch(e){
    // Never overwrite an account changed by another process. If quiescence
    // or exact stage identity cannot be re-established, hold with old+backup.
    verifyQuiescent();
    if(accountChanged){const undone=await db.collection('_User').updateOne({_id:user._id,accounts:newAccounts},{$set:{accounts:fresh.accounts}});if(undone.matchedCount!==1)throw Error('Rollback held: simulated account changed; use durable swap journal')}
    if((await db.listCollections({name:'trades'}).toArray()).length){verifyDocs(await db.collection('trades').find().toArray());await db.collection('trades').rename(stage)}
-   await db.collection(old).rename('trades');
+   await db.collection(old).rename('trades');swapDone=true;
    throw e;
   }
   // Keep old collection as reversible rollback, not attached to current journal.
   console.log('REPLACED',JSON.stringify({backup,backupSHA256:sha(encoded),rollbackCollection:old,swapJournal:journal,...EXPECTED}));
  }
-}finally{await client.close()}
+}finally{if(client)await client.close();if(lock&&(!swapStarted||swapDone))fs.unlinkSync(maintenance)}
