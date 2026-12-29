@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
+import {execFileSync} from 'node:child_process';
 import {MongoClient,BSON} from 'mongodb';
 import Papa from 'papaparse';
 import {useImportTrades} from '../src/utils/addTrades.js';
@@ -63,6 +64,27 @@ function verifyDocs(docs){
  if(JSON.stringify(flat.map(event).map(sig).sort())!==JSON.stringify(expectedFlat.map(sig).sort()))throw Error('Native flat execution reconciliation mismatch');
  return {days:docs.length,campaigns:actual.length,executions:flat.length,gross:EXPECTED.gross};
 }
+function verifyQuiescent(){
+ const uri=new URL(process.env.MONGO_URI);
+ if(uri.hostname!=='127.0.0.1'||uri.port!=='27028')throw Error('Expected isolated loopback journal database');
+ let appLoaded=false;
+ try{execFileSync('/bin/launchctl',['print','gui/'+process.getuid()+'/com.local.tradenote.app'],{stdio:'ignore'});appLoaded=true}catch(e){if(e.status!==113&&e.status!==1)throw e}
+ if(appLoaded)throw Error('Stop TradeNote app launch agent before replacement');
+ const ps=execFileSync('/bin/ps',['-axo','pid=,command='],{encoding:'utf8'});
+ if(ps.split('\n').some(line=>/\bnode(?:20)?\b/.test(line)&&/(?:TradeNote\/index\.mjs|TradeNote\/index\.mjs|--env-file=.*TradeNote\/app\.env.*index\.mjs)/.test(line)&&!line.includes('import-reviewed-uncapped')))throw Error('TradeNote app writer still running');
+ const clients=execFileSync('/usr/sbin/lsof',['-nP','-iTCP:27028','-sTCP:ESTABLISHED','-Fpc'],{encoding:'utf8'});
+ let pid=null,ours=false,mongo=false;
+ for(const line of clients.split('\n')){
+  if(line.startsWith('p'))pid=Number(line.slice(1));
+  if(line.startsWith('c')){
+   if(pid===process.pid)ours=true;
+   else if(line==='cmongod')mongo=true;
+   else throw Error('Other database client exists; no swap');
+  }
+ }
+ if(!ours||!mongo)throw Error('Cannot establish exclusive local journal writer');
+}
+function writePrivate(path,data){const fd=fs.openSync(path,'wx',0o600);try{fs.writeFileSync(fd,data);fs.fsyncSync(fd)}finally{fs.closeSync(fd)}}
 const client=await MongoClient.connect(process.env.MONGO_URI),db=client.db(process.env.TRADENOTE_DATABASE);
 try{
  const users=await db.collection('_User').find({}, {projection:{accounts:1,timeZone:1}}).toArray();
@@ -74,6 +96,7 @@ try{
  const now=new Date(),docs=Object.keys(trades).sort().map(k=>({_id:sha(RUN+':'+k).slice(0,10),_p_user:'_User$'+user._id,date:new Date(new Date(Number(k)*1000).toISOString().slice(0,10)),dateUnix:Number(k),openPositions:false,executions:executions[k],trades:trades[k],blotter:blotter[k],pAndL:pAndL[k],_rperm:[user._id],_wperm:[user._id],_acl:{[user._id]:{r:true,w:true}},_created_at:now,_updated_at:now}));
  console.log('VALIDATED',JSON.stringify(verifyDocs(docs)));
  if(mode==='replace'){
+  verifyQuiescent();
   const marker=path.join(path.dirname(backupDir),'verified-28800-import.json');
   if(fs.existsSync(marker))throw Error('Import marker already exists');
   const prior=await db.collection('trades').find().toArray();
@@ -83,30 +106,38 @@ try{
   const reserve=16*1024**3,stat=fs.statfsSync(backupDir);
   if(stat.bavail*stat.bsize<reserve+Buffer.byteLength(encoded)+100*1024**2)throw Error('SSD reserve cannot accommodate backup and stage');
   const stamp=Date.now(),backup=path.join(backupDir,'journal-before-28800-'+stamp+'.ejson');
-  const fd=fs.openSync(backup,'wx',0o600);try{fs.writeFileSync(fd,encoded);fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
+  writePrivate(backup,encoded);
   if(BSON.EJSON.stringify(BSON.EJSON.parse(fs.readFileSync(backup,'utf8')),{relaxed:false})!==encoded||sha(fs.readFileSync(backup))!==sha(encoded))throw Error('Backup exact verification failed');
   const stage='trades_stage_28800_'+stamp,old='trades_old_28582_'+stamp;
+  const journal=path.join(backupDir,'swap-28800-'+stamp+'.json');
+  writePrivate(journal,JSON.stringify({schema:'simulated-journal-swap-v1',backup,backupSHA256:sha(encoded),stage,old,originalAccount:OLD,newAccount:ACCOUNT,recovery:'Inspect collection names and current simulated account with app stopped. Retain old collection and backup. Never drop or overwrite a collection until its exact identity is verified.'}));
   await db.collection(stage).insertMany(docs);
   for(const i of await db.collection('trades').indexes()){if(i.name==='_id_')continue;const {key,v,ns,...options}=i;await db.collection(stage).createIndex(key,options)}
   verifyDocs(await db.collection(stage).find().toArray());
   // Last-moment exact comparison, no changes to application account or other collections.
+  verifyQuiescent();
   const current=await db.collection('trades').find().toArray();
-  if(BSON.EJSON.stringify({trades:current,accounts:user.accounts,userId:user._id},{relaxed:false})!==encoded)throw Error('Prior simulated journal changed during staging');
+  const fresh=await db.collection('_User').findOne({_id:user._id},{projection:{accounts:1}});
+  if(!fresh||BSON.EJSON.stringify({trades:current,accounts:fresh.accounts,userId:user._id},{relaxed:false})!==encoded)throw Error('Prior simulated journal or account changed during staging');
   await db.collection('trades').rename(old);
+  let accountChanged=false;const newAccounts=[{value:ACCOUNT,label:ACCOUNT}];
   try{
    await db.collection(stage).rename('trades');
-   const updated=await db.collection('_User').updateOne({_id:user._id,accounts:user.accounts},{$set:{accounts:[{value:ACCOUNT,label:ACCOUNT}]}});
-   if(updated.matchedCount!==1)throw Error('Simulated account changed');
-   verifyDocs(await db.collection('trades').find().toArray());
+   const updated=await db.collection('_User').updateOne({_id:user._id,accounts:fresh.accounts},{$set:{accounts:newAccounts}});
+   if(updated.matchedCount!==1)throw Error('Simulated account changed');accountChanged=true;
+   verifyDocs(await db.collection('trades').find().toArray());verifyQuiescent();
    const receipt=JSON.stringify({schema:'verified-simulated-journal-v1',runId:RUN,sourceSHA256:SOURCE_SHA,approvalSHA256:APPROVAL_SHA,ledgerDigest:LEDGER_DIGEST,independentlyVerifiedSource:true,importVerified:true,...EXPECTED});
-   const proofFd=fs.openSync(marker,'wx',0o600);try{fs.writeFileSync(proofFd,receipt);fs.fsyncSync(proofFd)}finally{fs.closeSync(proofFd)}
+   const markerTmp=marker+'.'+stamp+'.tmp';writePrivate(markerTmp,receipt);try{fs.linkSync(markerTmp,marker)}finally{fs.unlinkSync(markerTmp)}
   }catch(e){
-   if((await db.listCollections({name:'trades'}).toArray()).length)await db.collection('trades').rename(stage);
+   // Never overwrite an account changed by another process. If quiescence
+   // or exact stage identity cannot be re-established, hold with old+backup.
+   verifyQuiescent();
+   if(accountChanged){const undone=await db.collection('_User').updateOne({_id:user._id,accounts:newAccounts},{$set:{accounts:fresh.accounts}});if(undone.matchedCount!==1)throw Error('Rollback held: simulated account changed; use durable swap journal')}
+   if((await db.listCollections({name:'trades'}).toArray()).length){verifyDocs(await db.collection('trades').find().toArray());await db.collection('trades').rename(stage)}
    await db.collection(old).rename('trades');
-   await db.collection('_User').updateOne({_id:user._id},{$set:{accounts:user.accounts}});
    throw e;
   }
   // Keep old collection as reversible rollback, not attached to current journal.
-  console.log('REPLACED',JSON.stringify({backup,backupSHA256:sha(encoded),rollbackCollection:old,...EXPECTED}));
+  console.log('REPLACED',JSON.stringify({backup,backupSHA256:sha(encoded),rollbackCollection:old,swapJournal:journal,...EXPECTED}));
  }
 }finally{await client.close()}
